@@ -10,7 +10,7 @@ data class RobotSettings(
     val volume: Int = 50,
     val childLock: Boolean = false,
     val ledEnabled: Boolean = true,
-    val carpetMode: Int = 1, // 0=avoid, 1=standard, 2=boost
+    val carpetMode: Int = 1, // set_carpet_clean_mode: 0 avoid, 1 rise (vacuum only), 2 vacuum and mop, 3 dynamic lift
 )
 
 /** The levels the volume picker offers, as change_sound_volume values (0-100). */
@@ -33,6 +33,10 @@ data class DockSettings(
     val washMode: Int? = null,
     val smartWash: SmartWashSettings? = null,
     val autoEmptyMode: Int? = null,
+    val mopDrying: Boolean? = null,
+    val dryTimeSeconds: Int? = null,
+    val dryerAnswer: JsonObject? = null, // the whole answer, so a write can send back every field it held
+    val washWaterTemperature: Int? = null,
 )
 
 data class SmartWashSettings(val mode: Int, val intervalSeconds: Int) {
@@ -70,6 +74,7 @@ data class CleanSummary(
     val totalTimeSec: Long,
     val totalAreaMm2: Long,
     val totalCount: Int,
+    val patrolCount: Int = 0,
 )
 
 data class DndSettings(
@@ -80,4 +85,43 @@ data class DndSettings(
     val endMinute: Int = 0,
 )
 
-data class FloorMap(val name: String, val mapFlag: Int)
+/**
+ * The body for `app_set_dryer_setting`: the answer the robot gave with only `status`, and `on.dry_time`
+ * when given, changed. The answer carries more than those two (cliff timings, a count, the heating
+ * film time, the whole `off` block), and it is not known whether the robot merges a shorter body or
+ * replaces what it holds, so everything it reported is sent back.
+ */
+internal fun dryerSettingBody(reported: JsonObject?, enabled: Boolean, dryTimeSeconds: Int?): JsonObject {
+    val body = (reported ?: JsonObject(emptyMap())).toMutableMap()
+    body["status"] = JsonPrimitive(if (enabled) 1 else 0)
+    if (dryTimeSeconds != null) {
+        val on = ((reported?.get("on") as? JsonObject) ?: JsonObject(emptyMap())).toMutableMap()
+        on["dry_time"] = JsonPrimitive(dryTimeSeconds)
+        body["on"] = JsonObject(on)
+    }
+    return JsonObject(body)
+}
+
+/** The off-peak electricity window the robot is limited to, in the robot's local time. */
+data class ValleySettings(
+    val enabled: Boolean = false,
+    val startHour: Int = 22,
+    val startMinute: Int = 0,
+    val endHour: Int = 6,
+    val endMinute: Int = 0,
+)
+
+/**
+ * A saved map. [savedAt] is when the robot last stored it and [backupAt] when its on-robot backup
+ * was made, both in the robot's own epoch seconds; [backupAt] is null when the map has no backup.
+ */
+data class FloorMap(val name: String, val mapFlag: Int, val savedAt: Long? = null, val backupAt: Long? = null)
+
+/** Dynamic lift is a robot-side value some models report; the official app lists it only when it is the current mode. */
+const val CARPET_MODE_DYNAMIC_LIFT = 3
+
+/** Labels for `set_carpet_clean_mode` in value order (0 avoid, 1 rise, 2 vacuum and mop), as the official app names them. */
+fun carpetModeOptions(current: Int): List<String> {
+    val base = listOf("Avoid carpet", "Rise (vacuum only)", "Vacuum and mop (can wet carpet)")
+    return if (current == CARPET_MODE_DYNAMIC_LIFT) base + "Dynamic lift" else base
+}

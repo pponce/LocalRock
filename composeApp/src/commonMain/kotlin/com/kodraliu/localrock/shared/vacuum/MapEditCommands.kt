@@ -12,6 +12,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /*
@@ -48,6 +51,106 @@ fun V1Response.requireOk(method: String): V1Response {
     return this
 }
 
+/**
+ * What firmware puts in `result`, with no error object, for a method it has no handler for. An S7
+ * on 02.16.12 answered set_carpet_area and app_set_smart_door_sill this way: `"result":
+ * "unknown_method"`.
+ */
+internal const val UNKNOWN_METHOD_RESULT = "unknown_method"
+
+/** The robot doesn't know [method] at all, so nothing was changed. */
+class RobotUnsupportedCommandException(val method: String) :
+    RuntimeException("The robot doesn't support $method")
+
+/** True when the answer is `"unknown_method"`, bare or as the only item of a list. */
+internal fun V1Response.isUnknownMethod(): Boolean {
+    val r = result
+    val value = (if (r is JsonArray && r.size == 1) r[0] else r) as? JsonPrimitive ?: return false
+    return value.isString && value.content == UNKNOWN_METHOD_RESULT
+}
+
+/**
+ * [requireOk], and also fails when the robot doesn't know the command. That answer carries no
+ * error object, so [requireOk] alone takes it as success.
+ */
+fun V1Response.requireApplied(method: String): V1Response {
+    requireOk(method)
+    if (isUnknownMethod()) throw RobotUnsupportedCommandException(method)
+    return this
+}
+
+/** Thrown after a save the robot took only in part: it doesn't support [refused]. */
+class UnsupportedMapEditException(val refused: Set<ZoneKind>, savedOther: Boolean) :
+    RuntimeException(unsupportedMapEditMessage(refused, savedOther))
+
+private fun unsupportedKindsText(kinds: Set<ZoneKind>): String = listOfNotNull(
+    "carpet areas".takeIf { ZoneKind.CARPET in kinds },
+    "thresholds".takeIf { ZoneKind.THRESHOLD in kinds },
+).joinToString(" or ")
+
+/** What to tell the user after a save in which the robot refused [refused]. */
+internal fun unsupportedMapEditMessage(refused: Set<ZoneKind>, savedOther: Boolean): String =
+    "This robot doesn't support ${unsupportedKindsText(refused)}, so they were not saved." +
+        if (savedOther) " Your other changes were saved." else ""
+
+/** Note for the editor when the robot doesn't support some kinds, or null. */
+fun unsupportedMapEditNote(unsupported: Set<ZoneKind>): String? =
+    unsupportedKindsText(unsupported).takeIf { it.isNotEmpty() }?.let { "This robot doesn't support $it." }
+
+/** `new_feature_info` bit for drawing carpet areas (python-roborock is_map_carpet_add_support). */
+private const val MAP_CARPET_ADD_MASK = 1L shl 30
+
+/**
+ * Masks over the last 8 characters of `new_feature_info_str` for thresholds (python-roborock
+ * is_support_custom_door_sill and is_support_smart_door_sill).
+ */
+private const val CUSTOM_DOOR_SILL_MASK = 32L
+private const val SMART_DOOR_SILL_MASK = 1024L
+
+/**
+ * Kinds the robot's own `app_get_init_status` flags say it can't store, so the editor can grey their
+ * tools out before anything is drawn. An S7 on 02.16.12 reports neither carpet areas nor thresholds,
+ * and answers both commands with unknown_method. An unknown flag blocks nothing, and neither does a
+ * kind the map already holds: the robot plainly stores those.
+ */
+fun advertisedUnsupportedMapEdits(
+    newFeatureInfo: Long?,
+    newFeatureInfoStr: String?,
+    mapHasCarpets: Boolean,
+    mapHasThresholds: Boolean,
+): Set<ZoneKind> = buildSet {
+    if (newFeatureInfo != null && (newFeatureInfo and MAP_CARPET_ADD_MASK) == 0L && !mapHasCarpets) {
+        add(ZoneKind.CARPET)
+    }
+    val low = newFeatureInfoStr?.takeIf { it.length >= 8 }?.takeLast(8)?.toLongOrNull(16)
+    if (low != null && (low and (CUSTOM_DOOR_SILL_MASK or SMART_DOOR_SILL_MASK)) == 0L && !mapHasThresholds) {
+        add(ZoneKind.THRESHOLD)
+    }
+}
+
+/**
+ * Sends the changed categories of a zones-and-walls save in order. [restrictions] failing fails the
+ * save. A robot that doesn't know the [carpets] or [thresholds] command leaves that category out
+ * and the rest is still sent. Returns the kinds the robot refused that way.
+ */
+internal suspend fun sendMapEditCategories(
+    restrictions: (suspend () -> Any?)?,
+    carpets: (suspend () -> Any?)?,
+    thresholds: (suspend () -> Any?)?,
+): Set<ZoneKind> {
+    val refused = mutableSetOf<ZoneKind>()
+    restrictions?.invoke()
+    for ((kind, send) in listOf(ZoneKind.CARPET to carpets, ZoneKind.THRESHOLD to thresholds)) {
+        if (send == null) continue
+        try {
+            send()
+        } catch (e: RobotUnsupportedCommandException) {
+            refused += kind
+        }
+    }
+    return refused
+}
+
 /** Largest coordinate the robot's map can hold: 1024 pixels of 50 mm. */
 internal const val MAX_MAP_COORD_MM = 51_200
 
@@ -58,8 +161,9 @@ internal const val SAVE_MAP_TYPE_NO_GO = 0
 internal const val SAVE_MAP_TYPE_WALL = 1
 
 /**
- * Trailing entry the official app always appends to save_map, observed as `[100, 0]` on a robot
- * whose map list held a single map with mapFlag 0. Sent only in that captured situation.
+ * Trailing entry the official app always appends to save_map, `[100, mapFlag]` of the map being
+ * edited: captured as `[100, 0]` on a robot whose only map had mapFlag 0, and `[100, 1]` worked on a
+ * Qrevo S Pro whose only map is map 1 (issue #88).
  */
 internal const val SAVE_MAP_TYPE_MAP_INDEX = 100
 
@@ -86,14 +190,12 @@ fun restrictionSaveBlocker(map: ParsedMap, mapIndex: Int?): String? = mapIndexBl
 private const val MOP_ONLY_AREAS_BLOCK = 23
 
 /**
- * Every captured map edit named map index 0 (save_map's `[100, 0]`, and `"map_index": 0` on
- * carpets and thresholds) on a robot with one saved map. Anything else is not confirmed.
+ * Map edits name the map they change by its mapFlag (save_map's `[100, n]`, and `"map_index": n` on
+ * carpets and thresholds). The map being edited is only certain when the robot holds exactly one map.
+ * That map need not be map 0: a robot that once had a second floor can keep its only map as map 1.
  */
-fun mapIndexBlocker(mapIndex: Int?): String? = when (mapIndex) {
-    null -> "Saving map edits is only supported on robots with a single saved map for now."
-    0 -> null
-    else -> "Saving map edits is only confirmed for map 0. This robot's map is $mapIndex."
-}
+fun mapIndexBlocker(mapIndex: Int?): String? =
+    if (mapIndex == null) "Saving map edits is only supported on robots with a single saved map for now." else null
 
 fun restrictionVertexCount(walls: Int, zones: Int): Int = walls * 2 + zones * 4
 
@@ -171,10 +273,9 @@ internal fun encodeSaveMapParams(noGoZones: List<MapZone>, walls: List<VirtualWa
 
 /**
  * `[walls..., no-go zones..., [100, mapIndex]]`. The S7 takes the same list as its plain params,
- * `[100, 0]` included, and replaces its whole set with it like the S8 does (issue #14).
+ * `[100, mapIndex]` included, and replaces its whole set with it like the S8 does (issue #14).
  */
 internal fun saveMapData(noGoZones: List<MapZone>, walls: List<VirtualWall>, mapIndex: Int): JsonArray {
-    if (mapIndex != 0) throw MapEditException("Saving zones is only confirmed for map index 0")
     val vertices = restrictionVertexCount(walls.size, noGoZones.size)
     if (vertices > MAX_RESTRICTION_VERTICES) {
         throw MapEditException("Too many restrictions: $vertices of $MAX_RESTRICTION_VERTICES points used")
@@ -205,21 +306,34 @@ internal fun encodeGroundMaterialParams(segment: Int, materialId: Int, direction
         JsonPrimitive(segment), JsonPrimitive(materialId), JsonPrimitive(direction ?: NO_DIRECTION),
     ))))))
 
-/** One row of the robot's segment table, as `get_room_mapping` returns it. */
-data class SegmentEntry(val segment: Int, val roomId: String, val tagId: Int)
+/**
+ * One row of the robot's segment table, as `get_room_mapping` returns it. [tagId] is null on
+ * firmware that lists no tag column.
+ */
+data class SegmentEntry(val segment: Int, val roomId: String, val tagId: Int?)
 
 /**
- * The robot's `get_room_mapping` answer as `[segment, roomId, tag]` rows. An empty list means no
- * room has been assigned yet (S7 Max Ultra, Qrevo Edge, #33). Null means the answer is not a table
- * this app can write back whole, so name_segment must not be sent.
+ * Tag for a segment the robot lists without one: a segment that gets its first table entry, or
+ * any row on firmware without a tag column. In the capture the official app gave the previously
+ * unlisted segment 24 tag 12 when the user named it.
+ */
+internal const val NEW_SEGMENT_TAG = 12
+
+/**
+ * The robot's `get_room_mapping` answer as `[segment, roomId, tag]` rows, or `[segment, roomId]`
+ * rows on firmware without tags (S7 on 02.16.12, S4 on 02.06.26). An empty list means no room has
+ * been assigned yet (S7 Max Ultra, Qrevo Edge, #33). Null means the answer is not a table this app
+ * can write back whole, so name_segment must not be sent. A table that mixes the two row shapes is
+ * one of those.
  */
 internal fun parseSegmentTable(result: JsonElement?): List<SegmentEntry>? {
     val rows = result as? JsonArray ?: return null
+    val tagged = (rows.firstOrNull() as? JsonArray)?.let { it.size >= 3 }
     return rows.map { row ->
-        if (row !is JsonArray || row.size < 3) return null
+        if (row !is JsonArray || row.size < 2 || (row.size >= 3) != tagged) return null
         val segment = (row[0] as? JsonPrimitive)?.intOrNull ?: return null
         val roomId = (row[1] as? JsonPrimitive)?.content ?: return null
-        val tag = (row[2] as? JsonPrimitive)?.intOrNull ?: return null
+        val tag = if (row.size >= 3) (row[2] as? JsonPrimitive)?.intOrNull ?: return null else null
         SegmentEntry(segment, roomId, tag)
     }
 }
@@ -235,7 +349,9 @@ internal fun nameSegmentData(table: List<SegmentEntry>): JsonArray =
         JsonObject(mapOf(
             "iotRoomId" to JsonPrimitive(e.roomId),
             "robotRoomId" to JsonPrimitive(e.segment),
-            "robotTagId" to JsonPrimitive(e.tagId),
+            // Firmware without a tag column took 12 on a named segment (S7, 2026-11-15) and still
+            // lists no tag afterwards, so an untagged row is written back with it.
+            "robotTagId" to JsonPrimitive(e.tagId ?: NEW_SEGMENT_TAG),
         ))
     })
 
@@ -372,11 +488,11 @@ fun RobotCommandException.code(): Int? =
 
 suspend fun VacuumSession.setCarpetAreas(carpets: List<MapZone>, mapIndex: Int, withFlags: Boolean): V1Response =
     sendCommandRaw("set_carpet_area", encodeCarpetAreaParams(carpets, mapIndex, withFlags), timeoutMs = MAP_EDIT_TIMEOUT_MS)
-        .requireOk("set_carpet_area")
+        .requireApplied("set_carpet_area")
 
 suspend fun VacuumSession.setThresholds(thresholds: List<MapZone>, mapIndex: Int): V1Response =
     sendCommandRaw("app_set_smart_door_sill", encodeThresholdParams(thresholds, mapIndex), timeoutMs = MAP_EDIT_TIMEOUT_MS)
-        .requireOk("app_set_smart_door_sill")
+        .requireApplied("app_set_smart_door_sill")
 
 suspend fun VacuumSession.mergeSegment(segmentA: Int, segmentB: Int): V1Response =
     sendData("merge_segment", mergeSegmentData(segmentA, segmentB))
@@ -480,6 +596,51 @@ internal fun labStatusData(labStatus: Int, reserveMap: Int?): JsonArray =
         put("lab_status", JsonPrimitive(labStatus))
         reserveMap?.let { put("reserve_map", JsonPrimitive(it)) }
     })))
+
+/**
+ * The `map_info` entries of get_multi_maps_list. An unnamed map must still be listed: saving zones
+ * relies on the count being right. Each map lists its on-robot backup under `bak_maps`.
+ */
+internal fun parseFloorMapList(mapInfo: JsonArray): List<FloorMap> = mapInfo.mapNotNull { elem ->
+    val o = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
+    val flag = o["mapFlag"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
+    val name = o["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Map ${flag + 1}"
+    val backup = runCatching { o["bak_maps"]?.jsonArray?.firstOrNull()?.jsonObject }.getOrNull()
+    FloorMap(
+        name = name,
+        mapFlag = flag,
+        savedAt = o["add_time"]?.jsonPrimitive?.longOrNull,
+        backupAt = backup?.get("add_time")?.jsonPrimitive?.longOrNull,
+    )
+}
+
+/*
+ * On-robot map backups, from captures of the official app on the S8 Pro Ultra (2026-10-28, with
+ * multi-level maps on and off). The robot keeps one backup per saved map (max_bak_map 1), listed
+ * under the map as bak_maps. Backing up replaces it. Restoring put the map back as it was at backup
+ * time: a no-go zone added after the backup was gone again, a wall in the backup stayed. Neither
+ * used need_retry or start/end_edit_map. The older get_recover_maps answers unknown_method on the
+ * S8 and on the Qrevo Curv 2 Flow.
+ */
+
+/** `{"map_index": 0}`, or `{"is_bak": 1, "map_index": 0}` for the map's backup. */
+internal fun savedMapParams(mapFlag: Int, backup: Boolean): JsonObject = JsonObject(buildMap {
+    if (backup) put("is_bak", JsonPrimitive(1))
+    put("map_index", JsonPrimitive(mapFlag))
+})
+
+/** `{"map_flag": 0}`, the form manual_bak_map and recover_multi_map were captured with. */
+internal fun encodeMapFlagParams(mapFlag: Int): JsonObject = JsonObject(mapOf("map_flag" to JsonPrimitive(mapFlag)))
+
+/** Replaces [mapFlag]'s backup with the map as it is now. Answered ["ok"] within 2 s. */
+suspend fun VacuumSession.backupMap(mapFlag: Int): V1Response =
+    sendCommandRaw("manual_bak_map", encodeMapFlagParams(mapFlag), timeoutMs = MAP_EDIT_TIMEOUT_MS)
+        .requireOk("manual_bak_map")
+
+/** Puts [mapFlag] back to its backup. Answered ["ok"] after about 2.5 s, map_status passing 19. */
+suspend fun VacuumSession.restoreMapBackup(mapFlag: Int): V1Response =
+    sendCommandRaw("recover_multi_map", encodeMapFlagParams(mapFlag), timeoutMs = MAP_EDIT_TIMEOUT_MS)
+        .requireOk("recover_multi_map")
 
 suspend fun VacuumSession.setLabStatus(labStatus: Int, reserveMap: Int?): V1Response =
     sendData("set_lab_status", labStatusData(labStatus, reserveMap))
