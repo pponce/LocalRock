@@ -1,6 +1,7 @@
 package com.kodraliu.localrock.ui.onboarding
 
 import com.kodraliu.localrock.ui.exceptBottom
+import com.kodraliu.localrock.ui.adaptive.CenteredContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -62,6 +63,7 @@ import com.kodraliu.localrock.shared.onboarding.OnboardingSession
 import com.kodraliu.localrock.shared.onboarding.VacuumOnboarder
 import com.kodraliu.localrock.shared.onboarding.countryDomainFromIana
 import com.kodraliu.localrock.shared.onboarding.posixTzFromIana
+import com.kodraliu.localrock.shared.onboarding.sanitizeStackServer
 import com.kodraliu.localrock.shared.onboarding.supportedIanaTimezones
 import com.kodraliu.localrock.ui.LocalAppContainer
 import kotlinx.coroutines.CoroutineScope
@@ -144,6 +146,10 @@ private class AddVacuumModel(
                 // 1. Register a server-side onboarding session so the server recovers the
                 //    vacuum's public key while we provision it.
                 adminApi.login(adminPassword)
+                // Checked before the phone leaves the home network, where a broken stack is still easy to report.
+                val problems = adminApi.stackProblems()
+                if (problems.isNotEmpty()) error("The server is not ready for a vacuum: " + problems.joinToString("; "))
+                container.appSettings.setWifiCredentials(ssid, password)
                 val session = adminApi.startSession(duid)
                 val sessionId = session.sessionId
                     ?: error("Server did not return a session id")
@@ -247,16 +253,23 @@ private sealed interface PairOutcome {
     data class TimedOut(val samples: Int, val hasPublicKey: Boolean, val guidance: String?) : PairOutcome
 }
 
+private const val CAMERA_NAME_LIMIT = 15
+
 private fun String?.asSuffix(): String = this?.takeIf { it.isNotBlank() }?.let { " $it" } ?: ""
 
 private fun describe(e: Throwable): String = "${e::class.simpleName}: ${e.message ?: "Unknown error"}"
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AddVacuumScreen(onBack: () -> Unit) {
+fun AddVacuumScreen(onBack: () -> Unit, initialDuid: String? = null) {
     val container = LocalAppContainer.current
     val scope = rememberCoroutineScope()
-    val model = remember { AddVacuumModel(container, scope) }
+    val model = remember { AddVacuumModel(container, scope).also { m -> initialDuid?.let(m::selectDuid) } }
+    // Coming from a robot that is not paired yet: list the vacuums with the saved admin password, so it is already picked.
+    androidx.compose.runtime.LaunchedEffect(initialDuid) {
+        val saved = container.appSettings.adminPassword.value
+        if (initialDuid != null && !saved.isNullOrBlank()) model.loadDevices(saved.trim())
+    }
 
     val step by model.step.collectAsState()
     val running by model.running.collectAsState()
@@ -268,8 +281,8 @@ fun AddVacuumScreen(onBack: () -> Unit) {
     val error by model.error.collectAsState()
 
     var adminPassword by remember { mutableStateOf(container.appSettings.adminPassword.value.orEmpty()) }
-    var ssid by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var ssid by remember { mutableStateOf(container.appSettings.wifiSsid.value.orEmpty()) }
+    var password by remember { mutableStateOf(container.appSettings.wifiPassword.value.orEmpty()) }
     var timezone by remember { mutableStateOf(DEFAULT_IANA_TZ) }
 
     val canStartPairing = !running && !loadingDevices &&
@@ -287,83 +300,97 @@ fun AddVacuumScreen(onBack: () -> Unit) {
             )
         },
     ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding.exceptBottom())
-                .verticalScroll(rememberScrollState())
-                // Edge to edge: the content scrolls behind the navigation bar and ends above it.
-                .padding(bottom = padding.calculateBottomPadding())
-                .padding(horizontal = 16.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            Text(
-                "Put the robot in pairing mode, then connect it to your home Wi-Fi.",
-                style = MaterialTheme.typography.bodyLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+        CenteredContent {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding.exceptBottom())
+                    .verticalScroll(rememberScrollState())
+                    // Edge to edge: the content scrolls behind the navigation bar and ends above it.
+                    .padding(bottom = padding.calculateBottomPadding())
+                    .padding(horizontal = 16.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Text(
+                    "Put the robot in pairing mode, then connect it to your home Wi-Fi.",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
 
-            ServerVacuumCard(
-                adminPassword = adminPassword,
-                onAdminPasswordChange = { adminPassword = it },
-                devices = devices,
-                selectedDuid = selectedDuid,
-                loadingDevices = loadingDevices,
-                enabled = !running,
-                onLoadDevices = { model.loadDevices(adminPassword.trim()) },
-                onSelectDevice = { model.selectDuid(it) },
-            )
+                ServerVacuumCard(
+                    adminPassword = adminPassword,
+                    onAdminPasswordChange = { adminPassword = it },
+                    devices = devices,
+                    selectedDuid = selectedDuid,
+                    loadingDevices = loadingDevices,
+                    enabled = !running,
+                    onLoadDevices = { model.loadDevices(adminPassword.trim()) },
+                    onSelectDevice = { model.selectDuid(it) },
+                )
 
-            NetworkDetailsCard(
-                ssid = ssid,
-                password = password,
-                timezone = timezone,
-                running = running,
-                canStartPairing = canStartPairing,
-                onSsidChange = { ssid = it },
-                onPasswordChange = { password = it },
-                onTimezoneChange = { timezone = it },
-                onStartPairing = {
-                    model.start(
-                        adminPassword = adminPassword.trim(),
-                        ssid = ssid.trim(),
-                        password = password,
-                        timezone = timezone.trim(),
+                NetworkDetailsCard(
+                    ssid = ssid,
+                    password = password,
+                    timezone = timezone,
+                    running = running,
+                    canStartPairing = canStartPairing,
+                    onSsidChange = { ssid = it },
+                    onPasswordChange = { password = it },
+                    onTimezoneChange = { timezone = it },
+                    onStartPairing = {
+                        model.start(
+                            adminPassword = adminPassword.trim(),
+                            ssid = ssid.trim(),
+                            password = password,
+                            timezone = timezone.trim(),
+                        )
+                    },
+                )
+
+                val serverUrl by container.appSettings.serverBaseUrl.collectAsState()
+                val robotName = remember(serverUrl) { runCatching { sanitizeStackServer(serverUrl.orEmpty()) }.getOrNull() }
+                if (robotName != null && robotName.length > CAMERA_NAME_LIMIT) {
+                    Text(
+                        "The robot will remember this server as \"$robotName\". Pairing works with that name, but the robot's camera " +
+                            "and Matter requests are limited to $CAMERA_NAME_LIMIT characters including the trailing slash, " +
+                            "with no port. A name like api-r.example.com on port 443 fits.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                },
-            )
+                }
 
-            SetupProgressCard(step = step, running = running, serverStatus = serverStatus)
+                SetupProgressCard(step = step, running = running, serverStatus = serverStatus)
 
-            error?.let { message ->
-                SetupMessageCard(
-                    title = "Pairing failed",
-                    message = message,
-                    containerColor = MaterialTheme.colorScheme.errorContainer,
-                    contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                error?.let { message ->
+                    SetupMessageCard(
+                        title = "Pairing failed",
+                        message = message,
+                        containerColor = MaterialTheme.colorScheme.errorContainer,
+                        contentColor = MaterialTheme.colorScheme.onErrorContainer,
+                    )
+                }
+
+                result?.let { message ->
+                    SetupMessageCard(
+                        title = "Robot connected",
+                        message = message,
+                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                    )
+                }
+
+                SetupLogsCard(step = step, running = running, error = error, result = result)
+
+                Text(
+                    "After the robot joins your network, it will appear in the device list. " +
+                        "This can take around 30 seconds.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
+
+                Spacer(Modifier.height(8.dp))
             }
-
-            result?.let { message ->
-                SetupMessageCard(
-                    title = "Robot connected",
-                    message = message,
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
-                )
-            }
-
-            SetupLogsCard(step = step, running = running, error = error, result = result)
-
-            Text(
-                "After the robot joins your network, it will appear in the device list. " +
-                    "This can take around 30 seconds.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp),
-            )
-
-            Spacer(Modifier.height(8.dp))
         }
     }
 }

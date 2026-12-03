@@ -10,6 +10,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -52,8 +53,9 @@ class MapEditCommandsTest {
     }
 
     @Test
-    fun save_map_is_refused_for_maps_other_than_index_0() {
-        assertFailsWith<MapEditException> { encodeSaveMapParams(listOf(noGo), emptyList(), mapIndex = 1) }
+    fun save_map_names_the_robots_only_map_whatever_its_index() {
+        // A Qrevo S Pro kept its only map as map 1 and accepted [100, 1] (issue #88).
+        assertTrue(saveMapData(listOf(noGo), emptyList(), mapIndex = 1).toString().endsWith("[100,1]]"))
     }
 
     @Test
@@ -91,7 +93,7 @@ class MapEditCommandsTest {
             """{"map_index":0,"type":1,"zone_data":[[30660,24711,32317,24711,32317,23109,30660,23109]]}""",
             encodeCarpetAreaParams(listOf(carpetA), 0, withFlags = false).toString(),
         )
-        assertFailsWith<MapEditException> { encodeCarpetAreaParams(listOf(carpetA), 1, withFlags = false) }
+        assertTrue(encodeCarpetAreaParams(listOf(carpetA), 1, withFlags = false).toString().startsWith("{\"map_index\":1,"))
     }
 
     @Test
@@ -202,6 +204,19 @@ class MapEditCommandsTest {
         assertNull(parseSegmentTable(Json.parseToJsonElement("""["ok"]""")))
         // One row this app can't write back makes the whole table unsafe to send.
         assertNull(parseSegmentTable(Json.parseToJsonElement("""[[16,"33499526",14],[17,"12916427"]]""")))
+        assertNull(parseSegmentTable(Json.parseToJsonElement("""[[17,"12916427"],[16,"33499526",14]]""")))
+    }
+
+    @Test
+    fun a_table_without_tags_is_read_and_written_back_with_the_default_tag() {
+        // An S7 (a15, 02.16.12) after one room was named, 2026-11-15: no tag column.
+        val table = parseSegmentTable(Json.parseToJsonElement("""[[16,"7600617"]]"""))
+        assertEquals(listOf(SegmentEntry(16, "7600617", null)), table)
+        assertEquals(
+            """[{"iotRoomId":"7600617","robotRoomId":16,"robotTagId":12},""" +
+                """{"iotRoomId":"8626902","robotRoomId":20,"robotTagId":12}]""",
+            nameSegmentData(table!! + SegmentEntry(20, "8626902", NEW_SEGMENT_TAG)).toString(),
+        )
     }
 
     @Test
@@ -253,7 +268,7 @@ class MapEditCommandsTest {
         assertNull(restrictionSaveBlocker(map(blocks = setOf(19, 30, 31)), mapIndex = 0))
         assertTrue(restrictionSaveBlocker(map(blocks = setOf(23)), 0)!!.contains("mop-only"))
         assertTrue(restrictionSaveBlocker(map(noMop = listOf(noGo.copy(kind = ZoneKind.NO_MOP))), 0)!!.contains("no-mop"))
-        assertTrue(restrictionSaveBlocker(map(), mapIndex = 1)!!.contains("map 0"))
+        assertNull(restrictionSaveBlocker(map(), mapIndex = 1))
         assertTrue(restrictionSaveBlocker(map(), mapIndex = null)!!.contains("single saved map"))
     }
 
@@ -261,8 +276,42 @@ class MapEditCommandsTest {
     fun save_map_index_comes_from_a_single_map_list() {
         // The capture's get_multi_maps_list: one map, "Hus", mapFlag 0.
         assertEquals(0, saveMapIndex(listOf(FloorMap("Hus", 0))))
+        assertEquals(1, saveMapIndex(listOf(FloorMap("Home", 1))))
         assertNull(saveMapIndex(emptyList()))
         assertNull(saveMapIndex(listOf(FloorMap("Down", 0), FloorMap("Up", 1))))
+    }
+
+    @Test
+    fun backup_and_restore_name_the_map_by_its_flag() {
+        // manual_bak_map and recover_multi_map, captured on the S8 2026-10-28.
+        assertEquals("""{"map_flag":0}""", encodeMapFlagParams(0).toString())
+        assertEquals("""{"map_flag":2}""", encodeMapFlagParams(2).toString())
+    }
+
+    @Test
+    fun saved_map_and_backup_requests_match_capture() {
+        // get_multi_map as the official app sent it for the map list and the backup preview.
+        assertEquals("""{"map_index":0}""", savedMapParams(0, backup = false).toString())
+        assertEquals("""{"is_bak":1,"map_index":0}""", savedMapParams(0, backup = true).toString())
+    }
+
+    @Test
+    fun map_list_carries_each_maps_backup_time() {
+        // get_multi_maps_list from the S8 2026-10-28, after "Back up now" on "Hus".
+        val mapInfo = Json.parseToJsonElement(
+            """[{"mapFlag": 0, "add_time": 1792948453, "length": 3, "name": "Hus", "bak_maps": [{"mapFlag": 4, "add_time": 1793228732}]},""" +
+                """{"mapFlag": 1, "add_time": 1790866608, "length": 0, "name": "", "bak_maps": [{"mapFlag": 5, "add_time": 1790866608}]}]""",
+        ).jsonArray
+        assertEquals(
+            listOf(
+                FloorMap("Hus", 0, savedAt = 1792948453, backupAt = 1793228732),
+                FloorMap("Map 2", 1, savedAt = 1790866608, backupAt = 1790866608),
+            ),
+            parseFloorMapList(mapInfo),
+        )
+        // A map listed without bak_maps has no backup.
+        val noBackup = Json.parseToJsonElement("""[{"mapFlag": 0, "add_time": 1, "name": "Hus"}]""").jsonArray
+        assertNull(parseFloorMapList(noBackup).single().backupAt)
     }
 
     @Test
@@ -471,6 +520,114 @@ class MapEditCommandsTest {
         assertEquals(
             """{"data":[1,25000,24050,25000,26450],"need_retry":1}""",
             encodeSplitSegmentParams(1, a.first, a.second, b.first, b.second).toString(),
+        )
+    }
+
+    /*
+     * The answers below are from an S7 (roborock.vacuum.a15, firmware 02.16.12) edited through
+     * local_roborock_server (decompiled_mqtt.jsonl, 2026-11-15): it answered set_carpet_area and
+     * app_set_smart_door_sill with "unknown_method" and no error object.
+     */
+
+    @Test
+    fun unknown_method_answer_is_a_refusal() {
+        val unknown = V1Response(id = 13446, result = Json.parseToJsonElement("\"unknown_method\""), error = null)
+        assertFailsWith<RobotUnsupportedCommandException> { unknown.requireApplied("set_carpet_area") }
+        val listed = V1Response(id = 1, result = Json.parseToJsonElement("""["unknown_method"]"""), error = null)
+        assertFailsWith<RobotUnsupportedCommandException> { listed.requireApplied("app_set_smart_door_sill") }
+        val ok = V1Response(id = 13465, result = Json.parseToJsonElement("""["ok"]"""), error = null)
+        assertEquals(ok, ok.requireApplied("save_map"))
+        // requireOk keeps its meaning for callers that read the result themselves.
+        assertEquals(unknown, unknown.requireOk("set_carpet_area"))
+    }
+
+    @Test
+    fun error_answer_is_still_a_robot_error() {
+        val refused = V1Response(
+            id = 13464,
+            result = null,
+            error = Json.parseToJsonElement("""{"code":-10005,"message":"Param is not an array"}""").jsonObject,
+        )
+        assertFailsWith<RobotCommandException> { refused.requireApplied("save_map") }
+    }
+
+    @Test
+    fun a_refused_category_does_not_stop_the_rest_of_the_save() = runTest {
+        val sent = mutableListOf<String>()
+        val refused = sendMapEditCategories(
+            restrictions = { sent += "save_map" },
+            carpets = {
+                sent += "set_carpet_area"
+                throw RobotUnsupportedCommandException("set_carpet_area")
+            },
+            thresholds = { sent += "app_set_smart_door_sill" },
+        )
+        assertEquals(setOf(ZoneKind.CARPET), refused)
+        assertEquals(listOf("save_map", "set_carpet_area", "app_set_smart_door_sill"), sent)
+    }
+
+    @Test
+    fun other_robot_errors_still_fail_the_save() = runTest {
+        assertFailsWith<RobotCommandException> {
+            sendMapEditCategories(
+                restrictions = null,
+                carpets = { throw RobotCommandException("set_carpet_area", JsonObject(emptyMap())) },
+                thresholds = null,
+            )
+        }
+    }
+
+    @Test
+    fun unsupported_message_says_what_was_and_was_not_saved() {
+        assertEquals(
+            "This robot doesn't support carpet areas or thresholds, so they were not saved. Your other changes were saved.",
+            unsupportedMapEditMessage(setOf(ZoneKind.CARPET, ZoneKind.THRESHOLD), savedOther = true),
+        )
+        assertEquals(
+            "This robot doesn't support thresholds, so they were not saved.",
+            unsupportedMapEditMessage(setOf(ZoneKind.THRESHOLD), savedOther = false),
+        )
+        assertNull(unsupportedMapEditNote(emptySet()))
+        assertEquals("This robot doesn't support carpet areas.", unsupportedMapEditNote(setOf(ZoneKind.CARPET)))
+    }
+
+    /*
+     * Feature flags from app_get_init_status (2026-11-15): an S7 (a15, 02.16.12) reported
+     * new_feature_info 636084721975295 and new_feature_info_str "0000000000002000"; an S4 reported
+     * new_feature_info 159751 and no string.
+     */
+
+    @Test
+    fun the_s7s_flags_rule_out_carpet_areas_and_thresholds() {
+        assertEquals(
+            setOf(ZoneKind.CARPET, ZoneKind.THRESHOLD),
+            advertisedUnsupportedMapEdits(636084721975295L, "0000000000002000", mapHasCarpets = false, mapHasThresholds = false),
+        )
+        assertEquals(
+            "This robot doesn't support carpet areas or thresholds.",
+            unsupportedMapEditNote(setOf(ZoneKind.CARPET, ZoneKind.THRESHOLD)),
+        )
+    }
+
+    @Test
+    fun a_missing_flag_rules_out_nothing() {
+        assertEquals(setOf(ZoneKind.CARPET), advertisedUnsupportedMapEdits(159751L, null, false, false))
+        assertEquals(emptySet(), advertisedUnsupportedMapEdits(null, null, false, false))
+        // Shorter than the 8 characters python-roborock reads: unknown, not "no".
+        assertEquals(emptySet(), advertisedUnsupportedMapEdits(null, "2000", false, false))
+    }
+
+    @Test
+    fun set_flags_allow_carpet_areas_and_either_threshold_flag_allows_thresholds() {
+        assertEquals(emptySet(), advertisedUnsupportedMapEdits(1L shl 30, "00000020", false, false))
+        assertEquals(emptySet(), advertisedUnsupportedMapEdits(1L shl 30, "00000400", false, false))
+    }
+
+    @Test
+    fun a_kind_already_on_the_map_is_never_ruled_out() {
+        assertEquals(
+            emptySet(),
+            advertisedUnsupportedMapEdits(636084721975295L, "0000000000002000", mapHasCarpets = true, mapHasThresholds = true),
         )
     }
 }

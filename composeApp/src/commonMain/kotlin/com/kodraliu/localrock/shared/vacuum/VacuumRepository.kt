@@ -11,6 +11,7 @@ import com.kodraliu.localrock.shared.vacuum.map.MapZone
 import com.kodraliu.localrock.shared.vacuum.map.ParsedMap
 import com.kodraliu.localrock.shared.vacuum.map.ParsedMapRoom
 import com.kodraliu.localrock.shared.vacuum.map.VirtualWall
+import com.kodraliu.localrock.shared.vacuum.map.ZoneKind
 import com.kodraliu.localrock.shared.vacuum.map.parseB01Map
 import com.kodraliu.localrock.shared.vacuum.map.parseLegacyMap
 import kotlinx.coroutines.CancellationException
@@ -112,9 +113,26 @@ class VacuumRepository(
     /** The feature flags the robot reports itself; null until it has answered. */
     val robotFeatureSet: StateFlow<String?> = _robotFeatureSet
 
+    private val _robotNewFeatureInfo = MutableStateFlow<Long?>(null)
+    val robotNewFeatureInfo: StateFlow<Long?> = _robotNewFeatureInfo
+    private val _furnitureSupport = MutableStateFlow(FurnitureSupport.UNKNOWN)
+    val furnitureSupport: StateFlow<FurnitureSupport> = _furnitureSupport
+    private val featureReadMutex = Mutex()
+
     suspend fun fetchRobotFeatureSet() {
-        if (_robotFeatureSet.value != null) return
-        _robotFeatureSet.value = featureSetFromInitStatus(session.getInitStatus().requireOk("app_get_init_status").result)
+        if (_robotFeatureSet.value != null && _robotNewFeatureInfo.value != null) return
+        fetchFurnitureSupport()
+    }
+
+    /** Refresh the shared feature snapshot; failed reads cannot authorize furniture writes. */
+    suspend fun fetchFurnitureSupport(): FurnitureSupport = featureReadMutex.withLock {
+        _furnitureSupport.value = FurnitureSupport.UNKNOWN
+        _robotNewFeatureInfo.value = null
+        if (demo) return@withLock FurnitureSupport.UNKNOWN
+        val result = session.getInitStatus().requireOk("app_get_init_status").result
+        _robotFeatureSet.value = featureSetFromInitStatus(result)
+        _robotNewFeatureInfo.value = newFeatureInfoFromInitStatus(result)
+        furnitureSupportFromFlags(_robotNewFeatureInfo.value).also { _furnitureSupport.value = it }
     }
 
     private val _dockSettings = MutableStateFlow(DockSettings())
@@ -159,6 +177,11 @@ class VacuumRepository(
     /** True while the robot holds a newly built map that has not been saved yet. */
     val unsavedMapPresent: StateFlow<Boolean> = _status.map { it.unsavedMapPresent }
         .stateIn(scope, SharingStarted.Eagerly, false)
+    private val unansweredPolls = UnansweredPolls(STALE_LINK_FAILURE_THRESHOLD)
+
+    /** True once several status polls in a row got no answer; false again as soon as the robot replies or pushes. */
+    val unresponsive: StateFlow<Boolean> = unansweredPolls.unresponsive
+
     private var pollJob: Job? = null
     private var dpsJob: Job? = null
     private var mapPollJob: Job? = null
@@ -175,6 +198,7 @@ class VacuumRepository(
         dpsJob = scope.launch {
             session.dpsUpdates.collect { dps ->
                 println("[VacLocal] dps push: ${dps.keys}")
+                unansweredPolls.heardFromRobot()
                 _status.update { it.applyDpsPush(dps) }
             }
         }
@@ -189,6 +213,7 @@ class VacuumRepository(
                 runCatching { session.getStatus() }
                     .onSuccess { fresh ->
                         consecutiveFailures = 0
+                        unansweredPolls.heardFromRobot()
                         if (fresh != null) {
                             println("[VacLocal] get_status ok: state=${fresh.state} battery=${fresh.battery}")
                             _status.update { it.merge(fresh) }
@@ -198,6 +223,7 @@ class VacuumRepository(
                     }
                     .onFailure { e ->
                         consecutiveFailures++
+                        unansweredPolls.pollFailed()
                         println("[VacLocal] get_status FAILED (#$consecutiveFailures): ${e::class.simpleName}: ${e.message}")
                         if (consecutiveFailures >= STALE_LINK_FAILURE_THRESHOLD) {
                             // A timed-out RPC is not proof of a dead socket: a slow response or a
@@ -246,7 +272,10 @@ class VacuumRepository(
 
     suspend fun refreshStatus() {
         runCatching { session.getStatus() }.getOrNull()
-            ?.let { fresh -> _status.update { it.merge(fresh) } }
+            ?.let { fresh ->
+                unansweredPolls.heardFromRobot()
+                _status.update { it.merge(fresh) }
+            }
     }
 
     fun detach() {
@@ -296,14 +325,10 @@ class VacuumRepository(
         applyRoomNames()
     }
 
-    private fun resolveRoomName(room: ParsedMapRoom): String =
-        segmentToRoomId[room.id]?.let { homeRoomNames[it] } ?: room.name
-
     private fun applyRoomNames() {
-        _parsedMap.update { pm ->
-            pm?.copy(rooms = pm.rooms.map { it.copy(name = resolveRoomName(it)) })
-        }
-        _rooms.update { list -> list.map { it.copy(name = resolveRoomName(it)) } }
+        fun ParsedMapRoom.resolved() = withRoomTable(segmentToRoomId, homeRoomNames, rawSegmentTable)
+        _parsedMap.update { pm -> pm?.copy(rooms = pm.rooms.map { it.resolved() }) }
+        _rooms.update { list -> list.map { it.resolved() } }
     }
 
     /**
@@ -411,6 +436,21 @@ class VacuumRepository(
     /** Switches suction, water and route in one command, the only way in or out of SmartPlan. */
     suspend fun setCleanMotorMode(fanPower: Int, waterBoxMode: Int, mopMode: Int) {
         session.setCleanMotorMode(fanPower, waterBoxMode, mopMode).requireOk("set_clean_motor_mode")
+        // All three go out together, so the next change must start from these, not wait for a status poll.
+        _status.update { it.copy(fanPower = fanPower, waterBoxCustomMode = waterBoxMode) }
+        _mopMode.value = mopMode
+    }
+
+    suspend fun setCleanSequenceType(
+        type: Int,
+        fanPower: Int,
+        waterBoxMode: Int,
+        mopMode: Int,
+        repeat: Int? = null,
+    ) {
+        session.setCleanSequenceType(type, fanPower, waterBoxMode, mopMode, repeat)
+            .requireOk("app_set_clean_sequence_type")
+        _status.update { it.copy(cleanSequenceType = type, fanPower = fanPower, waterBoxCustomMode = waterBoxMode) }
         _mopMode.value = mopMode
     }
 
@@ -456,35 +496,52 @@ class VacuumRepository(
     }
 
 
-    private fun parseCleanRecord(result: JsonElement, recordId: Long): CleanRecord? {
-        val element = if (result is JsonArray) result.firstOrNull() ?: return null else result
-        return when (element) {
-            is JsonArray -> {
-                if (element.size < 6) return null
-                CleanRecord(
-                    beginEpoch = (element[0] as? JsonPrimitive)?.longOrNull ?: recordId,
-                    endEpoch = (element[1] as? JsonPrimitive)?.longOrNull ?: 0L,
-                    durationSeconds = (element[2] as? JsonPrimitive)?.longOrNull ?: 0L,
-                    areaMm2 = (element[3] as? JsonPrimitive)?.longOrNull ?: 0L,
-                    errorCode = (element[4] as? JsonPrimitive)?.intOrNull ?: 0,
-                    complete = (element[5] as? JsonPrimitive)?.intOrNull ?: 0,
-                )
+    /** The steps of one run, or null when the robot has no timeline (older models answer "not recognized"). */
+    suspend fun fetchCleanTimeline(record: CleanRecord): List<CleanTimelineStep>? {
+        val events = mutableListOf<CleanTimelineEvent>()
+        var from = 0
+        repeat(MAX_TIMELINE_PAGES) {
+            val response = runCatching { session.getCleanDetail(record.beginEpoch, from) }.getOrNull() ?: return null
+            if (response.error != null) return null
+            val page = CleanTimelineParser.parsePage(response.result) ?: return null
+            events += page.events
+            if (!page.more || page.num <= 0) {
+                return if (events.isEmpty()) null else CleanTimeline.build(events, record.endEpoch)
             }
-            is JsonObject -> CleanRecord(
-                beginEpoch = element["begin"]?.jsonPrimitive?.longOrNull ?: recordId,
-                endEpoch = element["end"]?.jsonPrimitive?.longOrNull ?: 0L,
-                durationSeconds = element["duration"]?.jsonPrimitive?.longOrNull ?: 0L,
-                areaMm2 = element["area"]?.jsonPrimitive?.longOrNull ?: 0L,
-                errorCode = element["error"]?.jsonPrimitive?.intOrNull ?: 0,
-                complete = element["complete"]?.jsonPrimitive?.intOrNull ?: 0,
-            )
-            else -> null
+            from = page.nextFrom
         }
+        return if (events.isEmpty()) null else CleanTimeline.build(events)
     }
 
     suspend fun resetConsumable(field: String) { session.resetConsumable(field) }
 
     suspend fun findMe() { session.findMe() }
+
+
+    suspend fun fetchOtaState(): String? = parseOtaState(session.getOtaState().requireOk("get_ota_state").result)
+
+    suspend fun fetchOtaProgress(): Int? = parseOtaProgress(session.getOtaProgress().requireOk("get_ota_progress").result)
+
+    suspend fun startPetSearch() {
+        val fresh = session.getStatus() ?: throw IllegalStateException("The robot's current status is unavailable")
+        _status.update { it.merge(fresh) }
+        if (!fresh.isDockedAndIdle()) {
+            throw IllegalStateException("Dock the robot and finish its current task before looking for your pet")
+        }
+        session.startPetSearch().requireOk("app_start_pet_patrol")
+    }
+
+    suspend fun fetchMatterStatus(): MatterInfo? =
+        parseMatterStatus(session.getMatterStatus().requireOk("matter.get_status").result)
+
+    suspend fun requestMatterKey() {
+        if (!matterKeyRequestAllowed(fetchMatterStatus()?.state)) {
+            throw IllegalStateException("The robot has joined a Matter platform; a new key could end that pairing")
+        }
+        session.downloadMatterKey().requireOk("matter.dnld_key")
+    }
+
+    suspend fun resetMatter() { session.resetMatter().requireOk("matter.reset") }
 
     suspend fun startRemoteControl() { session.appRcStart() }
 
@@ -500,6 +557,48 @@ class VacuumRepository(
     suspend fun cleanZones(zones: List<ZoneRect>) { session.appZonedClean(zones).requireOk("app_zoned_clean") }
 
     private val mapEditMutex = Mutex()
+
+    /** A furniture draft always starts from a successful fresh robot read, never a cached map. */
+    suspend fun loadFurnitureEditor(): FurnitureSnapshot = mapEditMutex.withLock { readFreshFurniture() }
+
+    suspend fun saveFurnitureEdits(baseline: FurnitureSnapshot, draft: List<FurniturePlacement>): FurnitureSnapshot =
+        mapEditMutex.withLock {
+            commitFurnitureEdits(baseline, draft, ::readFreshFurniture,
+                send = { method, params -> session.sendCommandRaw(method, params) })
+        }
+
+    private suspend fun readFreshFurniture(): FurnitureSnapshot {
+        if (demo) throw MapEditException("Furniture editing is not available in demo mode.")
+        val support = fetchFurnitureSupport()
+        support.blockedReason?.let { throw MapEditException(it) }
+        val statusResult = session.sendCommand("get_status").requireOk("get_status").result
+        val statusObject = (if (statusResult is JsonArray) statusResult.singleOrNull() else statusResult) as? JsonObject
+            ?: throw MapEditException("Couldn't read the robot's current status. Try refreshing.")
+        val fresh = ConsumableJson.decodeFromJsonElement(VacuumStatus.serializer(), statusObject)
+        _status.update { it.merge(fresh) }
+        if (fresh.state == null || fresh.inCleaning != 0 || fresh.state in ACTIVE_STATES)
+            throw MapEditException("Let the robot finish its current task before editing furniture.")
+        if (fresh.loadedMapFlag != 0)
+            throw MapEditException("Load the saved map before editing furniture.")
+        // Do not reuse a previously loaded map list if this request fails or has an unknown shape.
+        val response = session.getMultiMapsList().requireOk("get_multi_maps_list")
+        val result = response.result
+        val objectResult = (if (result is JsonArray) result.singleOrNull() else result) as? JsonObject
+        val maps = objectResult?.get("map_info") as? JsonArray
+        val onlyMap = maps?.singleOrNull() as? JsonObject
+        val mapIndex = (onlyMap?.get("mapFlag") as? JsonPrimitive)?.intOrNull
+        mapIndexBlocker(mapIndex)?.let { throw MapEditException(it) }
+        fetchMap()
+        val map = editableMap()
+        furnitureMapBlocker(map, mapIndex)?.let { throw MapEditException(it) }
+        return FurnitureSnapshot(map, support)
+    }
+    /**
+     * Map edit kinds (carpet areas, thresholds) this robot answered with unknown_method since the
+     * app started. The editor greys out their tools.
+     */
+    private val _unsupportedMapEdits = MutableStateFlow<Set<ZoneKind>>(emptySet())
+    val unsupportedMapEdits: StateFlow<Set<ZoneKind>> = _unsupportedMapEdits
 
     /** Why the map can't be edited right now, or null when it can. */
     fun editBlockedReason(map: ParsedMap? = _parsedMap.value, state: Int? = _status.value.state): String? = when {
@@ -536,6 +635,10 @@ class VacuumRepository(
      * category changed: whatever a command leaves out is deleted. save_map is refused when the map
      * holds restrictions this app can't write back ([restrictionSaveBlocker]). Succeeds only when a
      * fresh map shows every category as sent.
+     *
+     * A robot without carpet areas or thresholds answers their command with unknown_method (S7).
+     * The other categories are still saved and read back, the kind joins [unsupportedMapEdits], and
+     * [UnsupportedMapEditException] says what was not saved.
      */
     suspend fun saveMapEdits(
         noGoZones: List<MapZone>,
@@ -556,17 +659,27 @@ class VacuumRepository(
         val thresholdsChanged = !sameZones(thresholds, map.thresholds)
         if (!restrictionsChanged && !carpetsChanged && !thresholdsChanged) return@withLock
         if (restrictionsChanged) restrictionSaveBlocker(map, mapIndex)?.let { throw MapEditException(it) }
-        session.inEditSession {
-            if (restrictionsChanged) session.saveMap(noGoZones, walls, index)
-            if (carpetsChanged) session.setCarpetAreas(carpets, index, map.carpetFlagsPresent)
-            if (thresholdsChanged) session.setThresholds(thresholds, index)
+        val refused = session.inEditSession {
+            sendMapEditCategories(
+                restrictions = if (restrictionsChanged) suspend { session.saveMap(noGoZones, walls, index) } else null,
+                carpets = if (carpetsChanged) suspend { session.setCarpetAreas(carpets, index, map.carpetFlagsPresent) } else null,
+                thresholds = if (thresholdsChanged) suspend { session.setThresholds(thresholds, index) } else null,
+            )
         }
+        if (refused.isNotEmpty()) _unsupportedMapEdits.value = _unsupportedMapEdits.value + refused
         awaitMap { m ->
+            val carpetsShown = sameZones(carpets, m.carpetAreas) &&
+                m.carpetAreas.count { it.isRoundCarpet } == carpets.count { it.isRoundCarpet }
             restrictionsMatch(m, noGoZones, map.noMopZones, walls) &&
-                sameZones(carpets, m.carpetAreas) &&
-                m.carpetAreas.count { it.isRoundCarpet } == carpets.count { it.isRoundCarpet } &&
-                sameZones(thresholds, m.thresholds)
+                (ZoneKind.CARPET in refused || carpetsShown) &&
+                (ZoneKind.THRESHOLD in refused || sameZones(thresholds, m.thresholds))
         } ?: throw MapEditException(NOT_CONFIRMED)
+        if (refused.isNotEmpty()) {
+            val savedOther = restrictionsChanged ||
+                (carpetsChanged && ZoneKind.CARPET !in refused) ||
+                (thresholdsChanged && ZoneKind.THRESHOLD !in refused)
+            throw UnsupportedMapEditException(refused, savedOther)
+        }
     }
 
     /**
@@ -711,6 +824,43 @@ class VacuumRepository(
         _mapBytes.value = null
         _rooms.value = emptyList()
         rawSegmentTable = null
+    }
+
+    /**
+     * Replace [mapFlag]'s on-robot backup with the map as it is now. Confirmed by the backup's time
+     * changing in the map list; it is the robot's clock, so it is compared with the old time.
+     */
+    suspend fun backupFloorMap(mapFlag: Int): Unit = mapEditMutex.withLock {
+        val before = requireFloorMap(mapFlag).backupAt
+        session.backupMap(mapFlag)
+        fetchFloorMaps()
+        val after = _floorMaps.value.find { it.mapFlag == mapFlag }?.backupAt
+        if (after == null || after == before) throw MapEditException(NOT_CONFIRMED)
+    }
+
+    /**
+     * Put [mapFlag] back to its on-robot backup. Everything changed on the map since the backup is
+     * lost. Only for the loaded map, the case that was captured. Confirmed by the map's saved time
+     * changing, as it did right after the robot's "ok" in the capture.
+     */
+    suspend fun restoreFloorMapBackup(mapFlag: Int): Unit = mapEditMutex.withLock {
+        val floor = requireFloorMap(mapFlag)
+        if (floor.backupAt == null) throw MapEditException("This map has no backup on the robot yet")
+        if (mapFlag != currentFloorFlag.value) throw MapEditException("Load this map first, then restore its backup")
+        session.restoreMapBackup(mapFlag)
+        var restored = false
+        for (attempt in 0 until STATUS_READBACK_ATTEMPTS) {
+            if (attempt > 0) delay(STATUS_READBACK_DELAY_MS)
+            runCatching { fetchFloorMaps() }
+            val savedAt = _floorMaps.value.find { it.mapFlag == mapFlag }?.savedAt
+            restored = savedAt != null && savedAt != floor.savedAt
+            if (restored) break
+        }
+        if (!restored) throw MapEditException(NOT_CONFIRMED)
+        runCatching { refreshStatus() }
+        rawSegmentTable = null
+        runCatching { fetchMap() }
+        runCatching { rooms() }
     }
 
     /**
@@ -908,27 +1058,48 @@ class VacuumRepository(
 
     /** Null when the robot did not reply at all, so a read that timed out is not mistaken for an answer. */
     private suspend fun readBetaFeature(def: BetaFeatureDef): BetaFeatureState? {
-        val resp = runCatching { session.sendCommand(def.getMethod) }.getOrNull() ?: return null
-        val parsed = parseBetaReply(resp.result)
+        val resp = runCatching {
+            def.settingName?.let { session.getRobotSetting(it) } ?: session.sendCommand(def.getMethod)
+        }.getOrNull() ?: return null
+        val parsed = parseFeatureReply(def, resp.result)
         return BetaFeatureState(
             def = def,
-            value = parsed?.second,
-            key = parsed?.first,
-            raw = resp.result?.toString() ?: resp.error?.toString(),
+            value = parsed?.value,
+            key = parsed?.key,
+            // A field of a larger reply (get_status) keeps only that field, not the whole status.
+            raw = if (def.readKey != null && parsed != null) parsed.value.toString() else resp.result?.toString() ?: resp.error?.toString(),
             answered = resp.error == null,
+            reply = parsed?.reply,
         )
     }
+
+    /** The definitions the last read went through to the end; null until one has. */
+    private var betaFeatureDefsRead: List<BetaFeatureDef>? = null
+
+    /**
+     * Whether [defs] still has to be read: nothing answered yet, or the list changed since the last
+     * full read, as it does when the robot's own feature flags arrive after the server's.
+     */
+    fun betaFeaturesNeedReading(defs: List<BetaFeatureDef>): Boolean =
+        _betaFeatures.value.isEmpty() || defs != betaFeatureDefsRead
 
     /** Stops at the first option the robot does not reply to, so an offline robot costs one timeout, not one per option. */
     suspend fun fetchBetaFeatures(defs: List<BetaFeatureDef>) {
         _betaFeaturesLoading.value = true
         try {
             val states = mutableListOf<BetaFeatureState>()
-            for (def in defs) {
-                val state = readBetaFeature(def) ?: break
+            var complete = true
+            for (def in betaReadOrder(defs)) {
+                val state = readBetaFeature(def)
+                if (state == null) {
+                    complete = false
+                    break
+                }
                 if (state.answered && state.toggleable) states += state
             }
-            _betaFeatures.value = states
+            // Shown in the list's own order, not the order they were read in.
+            _betaFeatures.value = states.sortedBy { defs.indexOf(it.def) }.withoutReplaced()
+            if (complete) betaFeatureDefsRead = defs
         } finally {
             _betaFeaturesLoading.value = false
         }
@@ -942,18 +1113,39 @@ class VacuumRepository(
      * last time, then reads the option back so the screen shows what the robot holds. Throws the robot's
      * refusal, if any, after that.
      */
-    suspend fun setBetaFeature(id: String, on: Boolean) {
+    suspend fun setBetaFeature(id: String, on: Boolean) = writeBetaFeature(id, if (on) 1 else 0)
+
+    /** Writes one value of a multi-choice option, then reads it back so the screen shows what the robot holds. */
+    suspend fun setBetaChoice(id: String, value: Int) = writeBetaFeature(id, value)
+
+    private suspend fun writeBetaFeature(id: String, value: Int) {
         val current = _betaFeatures.value.firstOrNull { it.def.id == id } ?: return
-        val candidates = betaSetParamCandidates(current.key, on)
-        var last: V1Response? = null
-        for (i in betaSetTryOrder(candidates.size, betaSetAcceptedShape[id])) {
-            last = session.sendCommandRaw(current.def.setMethod, candidates[i])
-            if (last.error == null) betaSetAcceptedShape[id] = i
-            if (last.error?.get("code")?.jsonPrimitive?.intOrNull !in BetaShapeRefusalCodes) break
+        val method: String
+        val sent: V1Response?
+        val name = current.def.settingName
+        if (name != null) {
+            method = "app_set_robot_setting"
+            sent = session.setRobotSetting(name, value)
+        } else {
+            method = current.def.setMethod
+            val candidates = featureSetParamCandidates(current, value)
+            var last: V1Response? = null
+            for (i in betaSetTryOrder(candidates.size, betaSetAcceptedShape[id])) {
+                last = session.sendCommandRaw(method, candidates[i])
+                if (last.error == null) betaSetAcceptedShape[id] = i
+                if (last.error?.get("code")?.jsonPrimitive?.intOrNull !in BetaShapeRefusalCodes) break
+            }
+            sent = last
         }
-        val updated = readBetaFeature(current.def)?.takeIf { it.answered && it.toggleable }
-        if (updated != null) _betaFeatures.update { list -> list.map { if (it.def.id == id) updated else it } }
-        last?.requireOk(current.def.setMethod)
+        // Read back before requireOk on purpose: a refused write still refreshes the row with the robot's real value.
+        refreshBetaFeature(current.def)
+        sent?.requireOk(method)
+    }
+
+    private suspend fun refreshBetaFeature(def: BetaFeatureDef) {
+        readBetaFeature(def)?.takeIf { it.answered && it.toggleable }?.let { updated ->
+            _betaFeatures.update { list -> list.map { if (it.def.id == def.id) updated else it } }
+        }
     }
 
     suspend fun fetchDockSettings() {
@@ -964,6 +1156,59 @@ class VacuumRepository(
         _dockSettings.update { it.copy(smartWash = frequency) }
         val empty = runCatching { session.getDustCollectionMode().requireOk("get_dust_collection_mode").result as? JsonObject }.getOrNull()
         _dockSettings.update { it.copy(autoEmptyMode = (empty?.get("mode") as? JsonPrimitive)?.intOrNull) }
+        val dryer = runCatching { session.getDryerSetting().requireOk("app_get_dryer_setting").result as? JsonObject }.getOrNull()
+        (dryer?.get("status") as? JsonPrimitive)?.intOrNull?.let { status ->
+            val seconds = ((dryer["on"] as? JsonObject)?.get("dry_time") as? JsonPrimitive)?.intOrNull
+            _dockSettings.update { it.copy(mopDrying = status == 1, dryTimeSeconds = seconds, dryerAnswer = dryer) }
+        }
+        // The read answers {"wash_water_temperature": n}, where the setter takes {"values": n}.
+        val temperature = runCatching { session.getWashWaterTemperature().requireOk("get_wash_water_temperature").result as? JsonObject }.getOrNull()
+        _dockSettings.update { it.copy(washWaterTemperature = (temperature?.get("wash_water_temperature") as? JsonPrimitive)?.intOrNull) }
+    }
+
+    suspend fun setMopDrying(enabled: Boolean) {
+        // Sends back everything the robot reported, so the switch alone cannot change how long a run lasts.
+        val reported = _dockSettings.value.dryerAnswer
+        val body = dryerSettingBody(reported, enabled, if (reported == null) _dockSettings.value.dryTimeSeconds else null)
+        session.setDryerSetting(body).requireOk("app_set_dryer_setting")
+        _dockSettings.update { it.copy(mopDrying = enabled, dryerAnswer = body) }
+    }
+
+    suspend fun setDryTime(seconds: Int) {
+        val body = dryerSettingBody(_dockSettings.value.dryerAnswer, _dockSettings.value.mopDrying ?: true, seconds)
+        session.setDryerSetting(body).requireOk("app_set_dryer_setting")
+        _dockSettings.update { it.copy(dryTimeSeconds = seconds, dryerAnswer = body) }
+    }
+
+    suspend fun setWashWaterTemperature(value: Int) {
+        session.setWashWaterTemperature(value).requireOk("set_wash_water_temperature")
+        _dockSettings.update { it.copy(washWaterTemperature = value) }
+    }
+
+    private val _valleySettings = MutableStateFlow<ValleySettings?>(null)
+    val valleySettings: StateFlow<ValleySettings?> = _valleySettings
+
+    suspend fun fetchValleySettings() {
+        val answer = session.getValleyElectricityTimer().requireOk("get_valley_electricity_timer").result
+        val obj = (answer as? JsonArray)?.firstOrNull() as? JsonObject ?: answer as? JsonObject ?: return
+        fun int(key: String) = (obj[key] as? JsonPrimitive)?.intOrNull
+        _valleySettings.value = ValleySettings(
+            enabled = int("enabled") == 1,
+            startHour = int("start_hour") ?: 22,
+            startMinute = int("start_minute") ?: 0,
+            endHour = int("end_hour") ?: 6,
+            endMinute = int("end_minute") ?: 0,
+        )
+    }
+
+    suspend fun setValley(startHour: Int, startMinute: Int, endHour: Int, endMinute: Int) {
+        session.setValleyElectricityTimer(startHour, startMinute, endHour, endMinute).requireOk("set_valley_electricity_timer")
+        _valleySettings.value = ValleySettings(true, startHour, startMinute, endHour, endMinute)
+    }
+
+    suspend fun disableValley() {
+        session.closeValleyElectricityTimer().requireOk("close_valley_electricity_timer")
+        _valleySettings.update { it?.copy(enabled = false) }
     }
 
     suspend fun setWashMode(mode: Int) {
@@ -988,6 +1233,11 @@ class VacuumRepository(
 
     /** Pumps the robot's built-in water tank out through the dock. A refusal is raised, not ignored. */
     suspend fun emptyInbuiltWaterTank() {
+        val fresh = session.getStatus() ?: throw IllegalStateException("The robot's current status is unavailable")
+        _status.update { it.merge(fresh) }
+        if (!fresh.isDockedAndIdle()) {
+            throw IllegalStateException("Dock the robot and finish its current task before emptying its water tank")
+        }
         session.emptyInbuiltWaterTank().requireOk(APP_EMPTY_INBUILT_WATER_TANK)
     }
 
@@ -1011,6 +1261,7 @@ class VacuumRepository(
                     totalTimeSec = result["clean_time"]?.jsonPrimitive?.longOrNull ?: 0L,
                     totalAreaMm2 = result["clean_area"]?.jsonPrimitive?.longOrNull ?: 0L,
                     totalCount = result["clean_count"]?.jsonPrimitive?.intOrNull ?: 0,
+                    patrolCount = result["patrol_count"]?.jsonPrimitive?.intOrNull ?: 0,
                 )
                 (result["records"] as? JsonArray)
                     ?.mapNotNull { (it as? JsonPrimitive)?.longOrNull }
@@ -1065,13 +1316,7 @@ class VacuumRepository(
         } ?: return
         val mapInfoArr = obj["map_info"]?.jsonArray ?: return
         _maxFloorMaps.value = obj["max_multi_map"]?.jsonPrimitive?.intOrNull
-        _floorMaps.value = mapInfoArr.mapNotNull { elem ->
-            val o = runCatching { elem.jsonObject }.getOrNull() ?: return@mapNotNull null
-            val flag = o["mapFlag"]?.jsonPrimitive?.intOrNull ?: return@mapNotNull null
-            // An unnamed map must still be listed: saving zones relies on the count being right.
-            val name = o["name"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "Map ${flag + 1}"
-            FloorMap(name, flag)
-        }
+        _floorMaps.value = parseFloorMapList(mapInfoArr)
         _floorMapsLoaded.value = true
     }
 
@@ -1112,13 +1357,40 @@ class VacuumRepository(
      */
     suspend fun fetchMap(): MapResponse = mapFetchMutex.withLock { fetchMapLocked() }
 
+    /**
+     * A saved map, or with [backup] its on-robot backup, for showing in the map list. It takes its
+     * turn with the live map, since the session tracks one map request at a time.
+     */
+    suspend fun fetchSavedMap(mapFlag: Int, backup: Boolean): ParsedMap = mapFetchMutex.withLock {
+        readMap(session.fetchSavedMap(createSecurityData(rriotKeyProvider()), mapFlag, backup).data)
+    }
+
+    /** The map the robot drew for the run that began at [beginEpoch], for the history page. */
+    suspend fun fetchCleanRecordMap(beginEpoch: Long): ParsedMap = mapFetchMutex.withLock {
+        readMap(session.fetchCleanRecordMap(createSecurityData(rriotKeyProvider()), beginEpoch).data)
+    }
+
+    private fun readMap(data: ByteArray): ParsedMap =
+        runCatching { parseB01Map(data) }.getOrNull()
+            ?: runCatching { parseLegacyMap(data) }.getOrNull()
+            ?: throw MapEditException("The robot sent a map this app can't read")
+
     private val photoMutex = Mutex()
-    private val obstaclePhotos = mutableMapOf<String, ByteArray>()
+    private val obstaclePhotos = mutableMapOf<String, ObstaclePhotoData>()
 
     /** The photo the robot keeps for an obstacle on the map (#36), fetched once per photo id. */
-    suspend fun fetchObstaclePhoto(photoId: String): ByteArray = photoMutex.withLock {
+    suspend fun fetchObstaclePhoto(photoId: String): ObstaclePhotoData = photoMutex.withLock {
         obstaclePhotos[photoId]
             ?: session.fetchPhoto(createSecurityData(rriotKeyProvider()), photoId).also { obstaclePhotos[photoId] = it }
+    }
+
+    private val patrolThumbnails = mutableMapOf<Triple<Long, Int, Int>, List<PatrolThumbnail>>()
+
+    /** The thumbnails the robot took at one cruise point of a run, fetched once per point. */
+    suspend fun fetchPatrolThumbnails(taskId: Long, x: Int, y: Int): List<PatrolThumbnail> = photoMutex.withLock {
+        patrolThumbnails.getOrPut(Triple(taskId, x, y)) {
+            parsePatrolThumbnails(session.fetchPatrolPhotoData(createSecurityData(rriotKeyProvider()), taskId, x, y))
+        }
     }
 
     private suspend fun fetchMapLocked(): MapResponse {
@@ -1169,15 +1441,11 @@ class VacuumRepository(
         /** Map requests after a floor switch, [MAP_FAST_POLL_MS] apart: about a minute and a half. */
         const val FLOOR_SWITCH_MAP_REFRESHES = 12
         const val MAX_HISTORY_RECORDS = 20
+        const val MAX_TIMELINE_PAGES = 20
 
         const val READBACK_ATTEMPTS = 4
         const val READBACK_DELAY_MS = 2_000L
         const val SPLIT_RETRY_DELAY_MS = 12_000L
-        /**
-         * Tag for a segment that gets its first table entry. In the capture the official app gave
-         * the previously unlisted segment 24 tag 12 when the user named it.
-         */
-        const val NEW_SEGMENT_TAG = 12
         const val STATUS_READBACK_ATTEMPTS = 6
         const val STATUS_READBACK_DELAY_MS = 1_000L
 
@@ -1228,6 +1496,21 @@ private fun parseCronTimer(id: String, enabled: Boolean, cron: String): CleanTim
 
 const val CONSUMABLE_UNSUPPORTED = "unsupported"
 
+/** A room with its home name, its type tag and whether the robot's room table lists it. */
+internal fun ParsedMapRoom.withRoomTable(
+    segmentToRoomId: Map<Int, Long>,
+    homeRoomNames: Map<Long, String>,
+    table: List<SegmentEntry>?,
+): ParsedMapRoom {
+    val tagId = table?.firstOrNull { it.segment == id }?.tagId
+    return copy(
+        name = segmentToRoomId[id]?.let { homeRoomNames[it] } ?: name,
+        tag = tagId,
+        // The segment mapping outlives the raw table, which is cleared on a floor switch or map save.
+        inRoomTable = id in segmentToRoomId || table?.any { it.segment == id } == true,
+    )
+}
+
 /**
  * Segment id -> Roborock room id from a `get_room_mapping` result (`[[segment, "roomId", tag], ...]`).
  * Only the first two columns are read, which every firmware returns.
@@ -1248,6 +1531,7 @@ internal fun VacuumStatus.merge(fresh: VacuumStatus): VacuumStatus = fresh.copy(
     battery = fresh.battery ?: battery,
     state = fresh.state ?: state,
     fanPower = fresh.fanPower ?: fanPower,
+    cleanSequenceType = fresh.cleanSequenceType ?: cleanSequenceType,
     cleanArea = fresh.cleanArea ?: cleanArea,
     cleanTime = fresh.cleanTime ?: cleanTime,
     errorCode = fresh.errorCode ?: errorCode,
